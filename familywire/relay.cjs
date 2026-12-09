@@ -55,6 +55,9 @@ function createRelay({secret,dir,invites=[],ownerUserId='',now=Date.now,quotaByt
  const calendar=require('./calendar.cjs').createCalendarStore(db,{secret,now,capacity,chatsFor:chats,nameFor:id=>invitations.account(id)?.name||'Participant',canAccess:gameAccess,admission:(chat,user)=>member(chat,user)?.task_admission,ended:chat=>!!db.prepare('SELECT ended_at FROM chats WHERE id=?').get(chat)?.ended_at});
  const calendarShares=require('./calendar-shares.cjs').createCalendarShares(db,{secret,now,capacity,canAccess:gameAccess,admission:(chat,user)=>member(chat,user)?.task_admission,ended:chat=>!!db.prepare('SELECT ended_at FROM chats WHERE id=?').get(chat)?.ended_at});
  const browser=browserEnabled?new(require('./browser-rooms.cjs').BrowserRooms)({now,access:gameAccess,admission:(chat,user)=>member(chat,user)?.task_admission,active:chat=>{const c=db.prepare('SELECT ended_at FROM chats WHERE id=?').get(chat);return !!c&&!c.ended_at;},profile:user=>invitations.account(user)?.name||db.prepare('SELECT name FROM people WHERE user_id=?').get(user)?.name||'Participant',fixtureOrigin:browserFixtureOrigin}):null;
+ const retroOptions={now,capacity,canAccess:gameAccess,admission:(chat,user)=>member(chat,user)?.task_admission,historyShared:(chat,user)=>member(chat,user)?.history_shared===1,ended:chat=>!db.prepare('SELECT id FROM chats WHERE id=? AND ended_at IS NULL').get(chat),audience:chat=>chat==='family'?[...allowedIds]:db.prepare('SELECT user_id FROM chat_members WHERE chat_id=?').all(chat).map(r=>r.user_id),profile:user=>invitations.account(user)?.name||'Participant'};
+ const retroSaves=require('./retro-saves.cjs').createRetroSaves(db,retroOptions),retroRooms=require('./retro-rooms.cjs').createRetroRooms(retroOptions);
+ const retroTimer=setInterval(()=>retroRooms.prune(),100);retroTimer.unref();
  const gameOnline=user=>online().some(person=>person.userId===user);
  const games=createConnectFourStore(db,{now,canAccessChat:gameAccess,isOnline:gameOnline,onEvent:()=>wake(),pokerView:(state,user,kind,ids)=>['eights','checkers','signal','words','algebra','fleet'].includes(kind)?classic.view(kind,state,user,ids):poker.view(state,user)});
  poker=createPokerStore(db,{now,canAccessChat:gameAccess,isOnline:gameOnline,wallet:chipWallet,onEvent:()=>wake()});
@@ -127,6 +130,8 @@ function createRelay({secret,dir,invites=[],ownerUserId='',now=Date.now,quotaByt
    db.prepare('INSERT INTO people(user_id,name,last_seen) VALUES (?,?,?) ON CONFLICT(user_id) DO UPDATE SET name=excluded.name,last_seen=excluded.last_seen').run(userId,name,now());
    peers.set(device,{name,last:now(),userId});
    if(req.method==='GET'&&url.pathname==='/join'){peers.set(device,{name,last:now(),userId});wake();return finish(res,200,{protocol:2,userId,name,admin:!!invitations.account(userId)?.admin,owner:!!invitations.account(userId)?.owner,browserReady:!!browser,collaborationVersion:1,taskAccessVersion:collaboration.accessVersion(),ownAway:collaboration.away(userId),roomSecret:secret,people:people(),chats:chats(userId)});}
+   if(url.pathname.startsWith('/retro/transfers'))return req.method==='GET'&&url.pathname==='/retro/transfers'?finish(res,200,{transfers:[]}):finish(res,404,{error:'Game file sharing is not enabled on this server.'});
+   if(url.pathname.startsWith('/retro/'))return require('./retro-http.cjs').retroHTTP({req,url,userId,chat:requestChat,rooms:retroRooms,saves:retroSaves,binary:(status,bytes)=>{res.writeHead(status,{'Content-Type':'application/octet-stream','Content-Length':bytes.length,'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(bytes);},read:authenticatedRead,guard:()=>{if(!stillAuthenticated()||member(requestChat,userId)?.task_admission!==requestAdmission)throw Object.assign(Error('Game membership changed'),{status:403});},reply:(status,value)=>finish(res,status,value)});
    if(url.pathname.startsWith('/browser/')){
     const reply=(status,value)=>finish(res,status,{...value,serverNow:now()});
     if(!browser)return reply(404,{error:'Shared browser unavailable'});
@@ -296,7 +301,7 @@ function createRelay({secret,dir,invites=[],ownerUserId='',now=Date.now,quotaByt
    finish(res,404,{error:'Not found'});
   } catch(e) {finish(res,e.status||500,{error:e.status===413?'Maximum size exceeded':e.status===507?'FamilyWire storage is full; try again after older content expires':'Request failed'});}
  });
- server.pruneNow=prune;server.requestTimeout=120000; server.on('close',()=>{clearInterval(cleanup);clearInterval(scheduledTasks);for(const job of waiting)job();share.close();browser?.close();db.close();});
+ server.pruneNow=prune;server.requestTimeout=120000; server.on('close',()=>{clearInterval(cleanup);clearInterval(scheduledTasks);clearInterval(retroTimer);retroRooms.close();for(const job of waiting)job();share.close();browser?.close();db.close();});
  return server;
 }
 if(require.main===module&&process.env.BACKEND_URL){require('./proxy.cjs').createProxy(process.env.BACKEND_URL).listen(Number(process.env.PORT||45831),'0.0.0.0');}
